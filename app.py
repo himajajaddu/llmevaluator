@@ -7,6 +7,7 @@ import plotly.graph_objects as go
 import plotly.express as px
 from sklearn.metrics import precision_score, recall_score, f1_score
 from openai import OpenAI
+from rapidfuzz import fuzz, process
 
 # the newest OpenAI model is "gpt-5" which was released August 7, 2025.
 # do not change this unless explicitly requested by the user
@@ -86,6 +87,205 @@ def generate_mock_data():
         {"model_name": "Claude-3", "output": model2_output},
         {"model_name": "Gemini-Pro", "output": model3_output}
     ]
+
+def generate_mock_document():
+    """Generate a mock document text for similarity-based evaluation"""
+    return """
+INVOICE
+
+Invoice Number: INV-2024-001
+Invoice Date: 2024-03-15
+
+Vendor Information:
+Acme Corporation
+123 Main St, New York, NY 10001
+
+Bill To:
+Tech Solutions Inc
+456 Business Ave
+San Francisco, CA 94102
+
+LINE ITEMS:
+1. Software License
+   Quantity: 1
+   Unit Price: $1,000.00
+   Total: $1,000.00
+
+2. Support Services
+   Quantity: 5 hours
+   Unit Price: $50.00
+   Total: $250.00
+
+Subtotal: $1,250.00
+Tax: $0.00
+TOTAL AMOUNT: $1,250.00
+
+Currency: USD
+Payment Terms: Net 30
+
+Thank you for your business!
+"""
+
+# ============================================================================
+# DOCUMENT-BASED SIMILARITY EVALUATION
+# ============================================================================
+
+def calculate_document_similarity(extracted_value: Any, document_text: str) -> float:
+    """
+    Calculate similarity score between extracted value and document content
+    Returns a score from 0-100
+    """
+    if not extracted_value or not document_text:
+        return 0.0
+    
+    # Convert extracted value to string
+    value_str = str(extracted_value).strip()
+    
+    if not value_str:
+        return 0.0
+    
+    # For simple values, use partial ratio for fuzzy matching
+    # This handles minor formatting differences
+    similarity = fuzz.partial_ratio(value_str.lower(), document_text.lower())
+    
+    # Bonus points if exact match found
+    if value_str in document_text:
+        similarity = min(100, similarity + 10)
+    
+    return float(similarity)
+
+def evaluate_field_similarity(field_name: str, field_value: Any, document_text: str) -> Dict[str, Any]:
+    """Evaluate how well a field extraction matches the document"""
+    similarity_score = calculate_document_similarity(field_value, document_text)
+    
+    return {
+        "field": field_name,
+        "value": field_value,
+        "similarity_score": similarity_score,
+        "confidence": "High" if similarity_score > 90 else "Medium" if similarity_score > 70 else "Low"
+    }
+
+def select_best_field_extractions(model_outputs: List[Dict], document_text: str) -> Dict[str, Any]:
+    """
+    For each field, select the best extraction from all models based on document similarity
+    Returns a hybrid output combining best extractions from each model
+    """
+    # Flatten all model outputs to get all possible fields
+    def flatten_dict(d: Dict, parent_key: str = '', sep: str = '.') -> Dict:
+        items = []
+        for k, v in d.items():
+            new_key = f"{parent_key}{sep}{k}" if parent_key else k
+            if isinstance(v, dict):
+                items.extend(flatten_dict(v, new_key, sep=sep).items())
+            elif isinstance(v, list) and v and isinstance(v[0], dict):
+                for i, item in enumerate(v):
+                    items.extend(flatten_dict(item, f"{new_key}[{i}]", sep=sep).items())
+            else:
+                items.append((new_key, v))
+        return dict(items)
+    
+    # Collect all fields from all models
+    all_fields = set()
+    flattened_outputs = []
+    
+    for model_data in model_outputs:
+        flattened = flatten_dict(model_data["output"])
+        flattened_outputs.append({
+            "model_name": model_data["model_name"],
+            "fields": flattened
+        })
+        all_fields.update(flattened.keys())
+    
+    # For each field, find the best extraction
+    best_extractions = {}
+    field_details = []
+    
+    for field in all_fields:
+        candidates = []
+        
+        for model_output in flattened_outputs:
+            if field in model_output["fields"]:
+                value = model_output["fields"][field]
+                similarity = calculate_document_similarity(value, document_text)
+                candidates.append({
+                    "model_name": model_output["model_name"],
+                    "value": value,
+                    "similarity_score": similarity
+                })
+        
+        if candidates:
+            # Select the candidate with highest similarity
+            best_candidate = max(candidates, key=lambda x: x["similarity_score"])
+            best_extractions[field] = best_candidate["value"]
+            
+            field_details.append({
+                "field": field,
+                "selected_model": best_candidate["model_name"],
+                "selected_value": best_candidate["value"],
+                "similarity_score": best_candidate["similarity_score"],
+                "all_candidates": candidates
+            })
+    
+    return {
+        "best_extractions": best_extractions,
+        "field_details": field_details
+    }
+
+def evaluate_models_with_document(model_outputs: List[Dict], document_text: str) -> Dict[str, Any]:
+    """
+    Evaluate all models using document similarity
+    Returns comprehensive analysis including field-level best selections
+    """
+    # Flatten helper function
+    def flatten_dict(d: Dict, parent_key: str = '', sep: str = '.') -> Dict:
+        items = []
+        for k, v in d.items():
+            new_key = f"{parent_key}{sep}{k}" if parent_key else k
+            if isinstance(v, dict):
+                items.extend(flatten_dict(v, new_key, sep=sep).items())
+            elif isinstance(v, list) and v and isinstance(v[0], dict):
+                for i, item in enumerate(v):
+                    items.extend(flatten_dict(item, f"{new_key}[{i}]", sep=sep).items())
+            else:
+                items.append((new_key, v))
+        return dict(items)
+    
+    # Evaluate each model
+    model_evaluations = []
+    
+    for model_data in model_outputs:
+        flattened = flatten_dict(model_data["output"])
+        field_scores = []
+        
+        for field, value in flattened.items():
+            similarity = calculate_document_similarity(value, document_text)
+            field_scores.append({
+                "field": field,
+                "value": value,
+                "similarity_score": similarity
+            })
+        
+        # Calculate average similarity across all fields
+        avg_similarity = sum(f["similarity_score"] for f in field_scores) / len(field_scores) if field_scores else 0
+        
+        model_evaluations.append({
+            "model_name": model_data["model_name"],
+            "average_similarity": avg_similarity,
+            "field_scores": field_scores,
+            "total_fields": len(field_scores)
+        })
+    
+    # Get field-level best selections
+    best_selections = select_best_field_extractions(model_outputs, document_text)
+    
+    # Sort models by average similarity
+    model_evaluations.sort(key=lambda x: x["average_similarity"], reverse=True)
+    
+    return {
+        "model_evaluations": model_evaluations,
+        "best_selections": best_selections,
+        "best_overall_model": model_evaluations[0]["model_name"] if model_evaluations else None
+    }
 
 # ============================================================================
 # EVALUATION METRICS
@@ -388,7 +588,7 @@ def main():
     st.set_page_config(page_title="LLM Extraction Evaluator", layout="wide")
     
     st.title("🎯 LLM Extraction Evaluator")
-    st.markdown("Compare and evaluate LLM extraction results with ground truth or using LLM-as-judge")
+    st.markdown("Compare and evaluate LLM extraction results using multiple strategies")
     
     # Sidebar
     with st.sidebar:
@@ -396,23 +596,194 @@ def main():
         
         evaluation_mode = st.radio(
             "Evaluation Mode",
-            ["Ground Truth Comparison", "LLM-as-Judge", "Use Mock Data"],
-            help="Choose whether to compare against ground truth or use LLM to judge outputs"
+            ["Document-Based Similarity", "Ground Truth Comparison", "LLM-as-Judge", "Use Mock Data"],
+            help="Choose your evaluation strategy"
         )
         
         st.markdown("---")
         st.markdown("### About")
-        st.markdown("""
-        This app evaluates LLM extraction results using:
-        - **Precision**: Accuracy of extracted fields
-        - **Recall**: Coverage of all fields
-        - **F1 Score**: Harmonic mean of precision and recall
-        - **Exact Match**: Percentage of perfectly matched fields
-        - **Composite Score**: Weighted combination of all metrics
-        """)
+        if evaluation_mode == "Document-Based Similarity":
+            st.markdown("""
+            **Document-Based Similarity** (No LLM API needed!)
+            - Verifies extractions against the original document
+            - Uses fuzzy matching to find best field matches
+            - Selects best model per field automatically
+            - Creates hybrid output from all models
+            """)
+        else:
+            st.markdown("""
+            This app evaluates LLM extraction results using:
+            - **Precision**: Accuracy of extracted fields
+            - **Recall**: Coverage of all fields
+            - **F1 Score**: Harmonic mean of precision and recall
+            - **Exact Match**: Percentage of perfectly matched fields
+            - **Composite Score**: Weighted combination of all metrics
+            """)
     
     # Main content
-    if evaluation_mode == "Use Mock Data":
+    if evaluation_mode == "Document-Based Similarity":
+        st.subheader("📄 Document-Based Similarity Evaluation")
+        st.info("Upload your document and model outputs. The app will find the best extraction for each field using similarity matching - no LLM API needed!")
+        
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            document_file = st.file_uploader(
+                "Upload Document (TXT)",
+                type=['txt'],
+                help="Upload the original document text that was used for extraction"
+            )
+        
+        with col2:
+            model_files = st.file_uploader(
+                "Upload Model Outputs (JSON)",
+                type=['json'],
+                accept_multiple_files=True,
+                help="Upload JSON files containing extraction outputs from different models"
+            )
+        
+        # Option to use mock data
+        use_mock_doc = st.checkbox("Or use mock data for demonstration", value=False)
+        
+        if use_mock_doc or (document_file and model_files):
+            try:
+                # Load document and model outputs
+                if use_mock_doc:
+                    document_text = generate_mock_document()
+                    _, model_outputs = generate_mock_data()
+                    st.success("✓ Loaded mock document and model outputs")
+                else:
+                    document_text = document_file.read().decode('utf-8')
+                    model_outputs = []
+                    for model_file in model_files:
+                        model_output = json.load(model_file)
+                        model_name = model_file.name.replace('.json', '')
+                        model_outputs.append({
+                            "model_name": model_name,
+                            "output": model_output
+                        })
+                    st.success(f"✓ Loaded document and {len(model_outputs)} model outputs")
+                
+                # Display document preview
+                with st.expander("View Document"):
+                    st.text(document_text[:1000] + "..." if len(document_text) > 1000 else document_text)
+                
+                # Display model outputs
+                with st.expander("View Model Outputs"):
+                    for model_data in model_outputs:
+                        st.subheader(model_data["model_name"])
+                        st.json(model_data["output"])
+                
+                if st.button("Evaluate with Document Similarity", type="primary"):
+                    with st.spinner("Analyzing extractions against document..."):
+                        # Evaluate models
+                        results = evaluate_models_with_document(model_outputs, document_text)
+                        
+                        # Display best overall model
+                        st.success(f"🏆 Best Overall Model: **{results['best_overall_model']}**")
+                        
+                        # Display results in tabs
+                        tab1, tab2, tab3 = st.tabs(["Model Rankings", "Hybrid Best Output", "Field-Level Analysis"])
+                        
+                        with tab1:
+                            st.subheader("Model Rankings by Average Similarity")
+                            
+                            # Create ranking table
+                            ranking_data = []
+                            for eval_result in results["model_evaluations"]:
+                                ranking_data.append({
+                                    "Rank": len(ranking_data) + 1,
+                                    "Model": eval_result["model_name"],
+                                    "Avg Similarity": f"{eval_result['average_similarity']:.2f}%",
+                                    "Total Fields": eval_result["total_fields"]
+                                })
+                            
+                            st.dataframe(ranking_data, use_container_width=True)
+                            
+                            # Create bar chart
+                            fig = go.Figure(data=[
+                                go.Bar(
+                                    x=[r["model_name"] for r in results["model_evaluations"]],
+                                    y=[r["average_similarity"] for r in results["model_evaluations"]],
+                                    text=[f"{r['average_similarity']:.1f}%" for r in results["model_evaluations"]],
+                                    textposition='auto',
+                                    marker_color=['gold' if i == 0 else 'lightblue' for i in range(len(results["model_evaluations"]))]
+                                )
+                            ])
+                            fig.update_layout(
+                                title="Average Document Similarity by Model",
+                                xaxis_title="Model",
+                                yaxis_title="Average Similarity (%)",
+                                yaxis=dict(range=[0, 100])
+                            )
+                            st.plotly_chart(fig, use_container_width=True)
+                        
+                        with tab2:
+                            st.subheader("🌟 Hybrid Best Output")
+                            st.markdown("**This is the optimal output created by selecting the best extraction for each field across all models.**")
+                            
+                            best_extractions = results["best_selections"]["best_extractions"]
+                            st.json(best_extractions)
+                            
+                            # Download button
+                            st.download_button(
+                                label="Download Hybrid Best Output",
+                                data=json.dumps(best_extractions, indent=2),
+                                file_name="hybrid_best_output.json",
+                                mime="application/json"
+                            )
+                            
+                            # Show statistics
+                            field_details = results["best_selections"]["field_details"]
+                            model_contribution = {}
+                            for detail in field_details:
+                                model = detail["selected_model"]
+                                model_contribution[model] = model_contribution.get(model, 0) + 1
+                            
+                            st.markdown("### Model Contributions")
+                            contribution_data = [
+                                {"Model": model, "Fields Selected": count, "Percentage": f"{(count/len(field_details)*100):.1f}%"}
+                                for model, count in sorted(model_contribution.items(), key=lambda x: x[1], reverse=True)
+                            ]
+                            st.dataframe(contribution_data, use_container_width=True)
+                        
+                        with tab3:
+                            st.subheader("Field-Level Selection Details")
+                            st.markdown("See which model was selected for each field and why")
+                            
+                            # Create detailed table
+                            field_analysis = []
+                            for detail in results["best_selections"]["field_details"]:
+                                # Get all candidates for comparison
+                                candidates_str = " | ".join([
+                                    f"{c['model_name']}: {c['similarity_score']:.1f}%"
+                                    for c in detail["all_candidates"]
+                                ])
+                                
+                                field_analysis.append({
+                                    "Field": detail["field"],
+                                    "Selected Model": detail["selected_model"],
+                                    "Value": str(detail["selected_value"])[:50] + "..." if len(str(detail["selected_value"])) > 50 else str(detail["selected_value"]),
+                                    "Similarity": f"{detail['similarity_score']:.1f}%",
+                                    "All Models": candidates_str
+                                })
+                            
+                            df = pd.DataFrame(field_analysis)
+                            st.dataframe(df, use_container_width=True)
+                            
+                            # Show detailed per-model field scores
+                            st.markdown("### Detailed Model Scores")
+                            for eval_result in results["model_evaluations"]:
+                                with st.expander(f"📊 {eval_result['model_name']} - Field Scores"):
+                                    field_scores = pd.DataFrame(eval_result["field_scores"])
+                                    st.dataframe(field_scores, use_container_width=True)
+                
+            except json.JSONDecodeError as e:
+                st.error(f"Error parsing JSON: {str(e)}")
+            except Exception as e:
+                st.error(f"Error: {str(e)}")
+    
+    elif evaluation_mode == "Use Mock Data":
         st.info("Using generated mock data for demonstration")
         
         ground_truth, model_outputs = generate_mock_data()
